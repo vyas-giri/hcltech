@@ -3,4 +3,5 @@ __pycache__/
 output/
 models/
 audit.db
+.env
 .~lock*
