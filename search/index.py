@@ -5,10 +5,10 @@ import chromadb
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
-from cleaning.access import chroma_filter, is_active
+from cleaning.access import can_see, chroma_filter, is_active
 from cleaning.config import SENSITIVITY
 
-from .config import KEYWORD_WEIGHT, MODEL, MODEL_DIR, QUERY_PREFIX, STOPWORDS, UNITS_FILE
+from .config import KEYWORD_WEIGHT, MIN_SCORE, MODEL, MODEL_DIR, QUERY_PREFIX, STOPWORDS, SURE_SCORE, UNITS_FILE
 
 
 def stem(t):
@@ -51,25 +51,43 @@ class Index:
                         "sensitivity_rank": SENSITIVITY.index(u["sensitivity"])} for u in units],
         )
         self.ids = list(self.units)
-        self.bm25 = BM25Okapi([tokens(keyword_text(self.units[i])) for i in self.ids])
+        docs = [tokens(keyword_text(self.units[i])) for i in self.ids]
+        self.bm25 = BM25Okapi(docs)
+        self.vocab = {t[:5] for d in docs for t in d}
 
     def visible_ids(self, user):
         if not is_active(user):
             return set()
         return set(self.db.get(where=chroma_filter(user))["ids"])
 
-    def search(self, query, user, k=5):
-        if not is_active(user):
-            return []
-        vec = self.model.encode(QUERY_PREFIX + query, normalize_embeddings=True)
-        res = self.db.query(query_embeddings=[vec.tolist()], n_results=len(self.units), where=chroma_filter(user))
+    def embed(self, query):
+        return self.model.encode(QUERY_PREFIX + query, normalize_embeddings=True).tolist()
+
+    def rank(self, query, where):
+        res = self.db.query(query_embeddings=[self.embed(query)], n_results=len(self.units), where=where)
         sim = {i: 1 - d for i, d in zip(res["ids"][0], res["distances"][0])}
         bm = dict(zip(self.ids, self.bm25.get_scores(tokens(query))))
-        top = max([bm[i] for i in sim] + [1e-9])
+        top = max(max(bm.values()), 1e-9)
 
         hits = []
         for i, s in sim.items():
             u = self.units[i]
             score = (s + KEYWORD_WEIGHT * bm[i] / top) * (0.8 + 0.2 * u["trust"])
             hits.append({"unit": u, "similarity": round(s, 3), "score": round(score, 3)})
-        return sorted(hits, key=lambda h: h["score"], reverse=True)[:k]
+        return sorted(hits, key=lambda h: h["score"], reverse=True)
+
+    def search(self, query, user, k=5):
+        if not is_active(user):
+            return []
+        return self.rank(query, chroma_filter(user))[:k]
+
+    def unknown_terms(self, query):
+        return [t for t in tokens(query) if len(t) > 2 and t[:5] not in self.vocab]
+
+    def relevant(self, hits, query):
+        unknown = self.unknown_terms(query)
+        return [h for h in hits if h["score"] >= MIN_SCORE and (h["score"] >= SURE_SCORE or not unknown)]
+
+    def hidden_departments(self, query, user):
+        hits = self.relevant(self.rank(query, None)[:5], query)
+        return sorted({h["unit"]["department"] for h in hits if not can_see(user, h["unit"])})
